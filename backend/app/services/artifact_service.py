@@ -1,0 +1,315 @@
+from typing import Optional, List
+from datetime import datetime, timezone
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+
+from app.models.artifact import Artifact
+from app.models.report import Report
+from app.models.query import Query
+from app.schemas.artifact_schema import (
+    ArtifactCreate,
+    ArtifactUpdate,
+)
+
+
+class ArtifactService:
+    """Service for managing Artifact CRUD operations."""
+
+    async def create(
+        self,
+        db: AsyncSession,
+        payload: ArtifactCreate,
+        user_id: str,
+        organization_id: str,
+    ) -> Artifact:
+        """Create a new artifact."""
+        artifact = Artifact(
+            report_id=str(payload.report_id),
+            user_id=str(user_id),
+            organization_id=str(organization_id),
+            title=payload.title,
+            mode=payload.mode,
+            content=payload.content,
+            generation_prompt=payload.generation_prompt,
+            completion_id=payload.completion_id,
+            version=1,
+        )
+        db.add(artifact)
+        await db.commit()
+        await db.refresh(artifact)
+        return artifact
+
+    async def get(self, db: AsyncSession, artifact_id: str) -> Optional[Artifact]:
+        """Get an artifact by ID."""
+        stmt = select(Artifact).where(
+            Artifact.id == str(artifact_id),
+            Artifact.deleted_at.is_(None),
+        )
+        res = await db.execute(stmt)
+        return res.scalar_one_or_none()
+
+    async def list_by_report(self, db: AsyncSession, report_id: str) -> List[Artifact]:
+        """List all artifacts for a report."""
+        stmt = (
+            select(Artifact)
+            .where(
+                Artifact.report_id == str(report_id),
+                Artifact.deleted_at.is_(None),
+            )
+            .order_by(Artifact.created_at.desc())
+        )
+        res = await db.execute(stmt)
+        return list(res.scalars().all())
+
+    async def list_presentations(
+        self, db: AsyncSession, organization_id: str
+    ) -> List[Artifact]:
+        """List all slides artifacts (presentations) for an organization.
+
+        Keeps only the latest version per report so re-generated decks don't
+        show as duplicates.
+        """
+        stmt = (
+            select(Artifact)
+            .where(
+                Artifact.organization_id == str(organization_id),
+                Artifact.mode == "slides",
+                Artifact.deleted_at.is_(None),
+            )
+            .order_by(Artifact.created_at.desc())
+        )
+        res = await db.execute(stmt)
+        rows = list(res.scalars().all())
+
+        latest_per_report: dict = {}
+        for a in rows:
+            rid = str(a.report_id)
+            if rid not in latest_per_report:
+                latest_per_report[rid] = a
+        return list(latest_per_report.values())
+
+    async def list_gallery(
+        self, db: AsyncSession, organization_id: str
+    ) -> List[Artifact]:
+        """List every generated artifact (all modes) for an org — the Artifacts
+        gallery. Keeps only the latest version per (report, mode) so
+        re-generated dashboards/decks don't show as duplicates. Skips failed.
+        """
+        stmt = (
+            select(Artifact)
+            .where(
+                Artifact.organization_id == str(organization_id),
+                Artifact.deleted_at.is_(None),
+                Artifact.status != "failed",
+            )
+            .order_by(Artifact.created_at.desc())
+        )
+        res = await db.execute(stmt)
+        rows = list(res.scalars().all())
+
+        latest: dict = {}
+        for a in rows:
+            key = f"{a.report_id}:{a.mode}"
+            if key not in latest:
+                latest[key] = a
+        return list(latest.values())
+
+    async def get_latest_by_report(
+        self, db: AsyncSession, report_id: str
+    ) -> Optional[Artifact]:
+        """Get the most recent artifact for a report."""
+        stmt = (
+            select(Artifact)
+            .where(
+                Artifact.report_id == str(report_id),
+                Artifact.deleted_at.is_(None),
+            )
+            .order_by(Artifact.created_at.desc())
+            .limit(1)
+        )
+        res = await db.execute(stmt)
+        return res.scalar_one_or_none()
+
+    async def update(
+        self, db: AsyncSession, artifact_id: str, patch: ArtifactUpdate
+    ) -> Optional[Artifact]:
+        """Update an existing artifact."""
+        artifact = await self.get(db, artifact_id)
+        if not artifact:
+            return None
+
+        if patch.title is not None:
+            artifact.title = patch.title
+        if patch.content is not None:
+            artifact.content = patch.content
+            artifact.version += 1  # Increment version on content change
+        if patch.generation_prompt is not None:
+            artifact.generation_prompt = patch.generation_prompt
+
+        db.add(artifact)
+        await db.commit()
+        await db.refresh(artifact)
+        return artifact
+
+    async def delete(self, db: AsyncSession, artifact_id: str) -> bool:
+        """Soft delete an artifact."""
+        artifact = await self.get(db, artifact_id)
+        if not artifact:
+            return False
+
+        from datetime import datetime
+        artifact.deleted_at = datetime.utcnow()
+        db.add(artifact)
+        await db.commit()
+        return True
+
+    async def create_new_version(
+        self,
+        db: AsyncSession,
+        artifact_id: str,
+        new_content: dict,
+        user_id: str,
+        generation_prompt: Optional[str] = None,
+        completion_id: Optional[str] = None,
+    ) -> Optional[Artifact]:
+        """Create a new version of an artifact by copying and updating content."""
+        original = await self.get(db, artifact_id)
+        if not original:
+            return None
+
+        new_artifact = Artifact(
+            report_id=original.report_id,
+            user_id=str(user_id),
+            organization_id=original.organization_id,
+            title=original.title,
+            mode=original.mode,
+            content=new_content,
+            generation_prompt=generation_prompt,
+            completion_id=completion_id,
+            version=original.version + 1,
+        )
+        db.add(new_artifact)
+        await db.commit()
+        await db.refresh(new_artifact)
+        return new_artifact
+
+    async def duplicate(
+        self,
+        db: AsyncSession,
+        artifact_id: str,
+        user_id: str,
+    ) -> Optional[Artifact]:
+        """Duplicate an artifact to make it the latest version.
+
+        This creates a copy of the artifact with a new timestamp,
+        effectively making it the 'default' since latest = default.
+        Also copies the thumbnail if it exists.
+        """
+        original = await self.get(db, artifact_id)
+        if not original:
+            return None
+
+        # Get the highest version for this report
+        existing = await self.list_by_report(db, original.report_id)
+        max_version = max((a.version for a in existing), default=0)
+
+        new_artifact = Artifact(
+            report_id=original.report_id,
+            user_id=str(user_id),
+            organization_id=original.organization_id,
+            title=original.title,
+            mode=original.mode,
+            content=original.content,
+            generation_prompt=original.generation_prompt,
+            completion_id=original.completion_id,
+            version=max_version + 1,
+        )
+        db.add(new_artifact)
+        await db.commit()
+        await db.refresh(new_artifact)
+
+        # Copy thumbnail from original artifact if it exists, otherwise regenerate
+        import asyncio
+        from app.services.thumbnail_service import ThumbnailService
+        thumbnail_service = ThumbnailService()
+
+        if original.thumbnail_path:
+            new_thumbnail_path = thumbnail_service.copy_thumbnail(
+                str(original.id), str(new_artifact.id)
+            )
+            if new_thumbnail_path:
+                new_artifact.thumbnail_path = new_thumbnail_path
+                await db.commit()
+        else:
+            # Original has no thumbnail - regenerate for the report in background
+            asyncio.create_task(thumbnail_service.regenerate_for_report(str(new_artifact.report_id)))
+
+        return new_artifact
+
+    async def refresh_artifact(
+        self,
+        db: AsyncSession,
+        artifact_id: str,
+        current_user,
+        organization,
+    ) -> dict:
+        """Re-query connectors and refresh a dashboard's data on demand (Live
+        Artifacts).
+
+        Loads the org-scoped Artifact, gathers every re-runnable step under its
+        report (via report → queries → steps with non-empty code) and re-executes
+        each one through the existing StepService.rerun_step primitive. Fail-soft:
+        a single failing step never aborts the rest. Returns a summary dict with an
+        in-memory refresh timestamp (no freshness column is persisted).
+        """
+        from app.errors import AppError, ErrorCode
+        from app.services.step_service import StepService
+
+        # Load + org-scope (mirror update_artifact_spec's 404 discipline).
+        artifact = await self.get(db, artifact_id)
+        if not artifact or str(artifact.organization_id) != str(organization.id):
+            raise AppError.not_found(ErrorCode.ARTIFACT_NOT_FOUND, "Artifact not found")
+
+        report_id = str(artifact.report_id)
+
+        # Fan-out: report → queries → steps. For each query prefer its default
+        # step, otherwise take all of its steps; keep only steps with non-empty
+        # code (the re-runnable primitive), deduped by step id.
+        q_res = await db.execute(select(Query).where(Query.report_id == report_id))
+        queries = list(q_res.scalars().all())
+
+        step_ids: List[str] = []
+        seen = set()
+        for q in queries:
+            candidates = []
+            default_step = q.default_step if q.default_step else None
+            if default_step is not None:
+                candidates.append(default_step)
+            else:
+                candidates.extend(q.steps or [])
+            for st in candidates:
+                if st is None or not (st.code or "").strip():
+                    continue
+                sid = str(st.id)
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                step_ids.append(sid)
+
+        step_service = StepService()
+        refreshed = 0
+        failed = 0
+        for sid in step_ids:
+            try:
+                await step_service.rerun_step(db, sid, current_user)
+                refreshed += 1
+            except Exception:
+                failed += 1
+
+        return {
+            "artifact_id": str(artifact.id),
+            "report_id": report_id,
+            "refreshed": refreshed,
+            "failed": failed,
+            "last_refreshed_at": datetime.now(timezone.utc).isoformat(),
+        }

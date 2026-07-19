@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+# OPTIONAL / LEGACY: the main `Dockerfile` is now self-contained — its `base`
+# stage holds exactly this runtime setup, so `docker compose up -d --build`
+# needs NO pre-built `cityagent-base:dev`. This file (+ scripts/build.sh) is kept
+# only as a fast dev-iteration path that pre-bakes the heavy apt layer once.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends \
+      curl ca-certificates gnupg git openssh-client python3 python3-venv \
+      tini libpq5 vim-tiny libreoffice-impress libreoffice-writer libreoffice-calc poppler-utils && \
+    curl -sSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg && \
+    ARCH="$(dpkg --print-architecture)" && \
+    echo "deb [arch=${ARCH} signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/24.04/prod noble main" > /etc/apt/sources.list.d/microsoft-prod-24.04.list && \
+    apt-get update && \
+    ACCEPT_EULA=Y apt-get install -y --no-install-recommends unixodbc tdsodbc freetds-dev && \
+    (ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 || echo "WARN: msodbcsql18 not available for ${ARCH}") && \
+    if [ "${ARCH}" = "amd64" ]; then \
+      echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/22.04/prod jammy main" > /etc/apt/sources.list.d/microsoft-prod-22.04.list && \
+      printf 'Package: *\nPin: origin packages.microsoft.com\nPin: release n=jammy\nPin-Priority: 100\n\nPackage: msodbcsql17\nPin: origin packages.microsoft.com\nPin: release n=jammy\nPin-Priority: 900\n' > /etc/apt/preferences.d/microsoft-odbc && \
+      apt-get update && \
+      (ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql17 || echo "WARN: msodbcsql17 install failed"); \
+    fi && \
+    apt-get install -y --no-install-recommends libreoffice-impress libreoffice-writer libreoffice-calc poppler-utils && \
+    python3 -m venv /tmp/pw && /tmp/pw/bin/pip install --no-cache-dir playwright && \
+    /tmp/pw/bin/playwright install-deps chromium && rm -rf /tmp/pw && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+# Oracle Instant Client 19c (basiclite) — enables python-oracledb THICK mode so
+# the Oracle connector can talk to legacy servers (pre-12.1) + TCPS. Thick is a
+# superset of thin; if these libs were missing the client just stays in thin mode.
+# Heavy layer, built once. amd64 → x64 build; arm64 → arm64 build (Oracle's arm64
+# Instant Client tops out at 19.10, x64 at 19.19). libaio is a runtime dep.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libaio1t64 unzip curl ca-certificates && \
+    for d in /usr/lib/*-linux-gnu; do [ -e "$d/libaio.so.1t64" ] && ln -sfn "$d/libaio.so.1t64" "$d/libaio.so.1"; done && \
+    ARCH="$(uname -m)" && \
+    if [ "${ARCH}" = "x86_64" ]; then \
+      IC_URL="https://download.oracle.com/otn_software/linux/instantclient/1919000/instantclient-basiclite-linux.x64-19.19.0.0.0dbru.zip"; \
+    elif [ "${ARCH}" = "aarch64" ]; then \
+      IC_URL="https://download.oracle.com/otn_software/linux/instantclient/191000/instantclient-basiclite-linux.arm64-19.10.0.0.0dbru.zip"; \
+    else \
+      echo "WARN: no Oracle Instant Client for ${ARCH}; skipping (thin mode only)"; IC_URL=""; \
+    fi && \
+    mkdir -p /opt/oracle && \
+    if [ -n "${IC_URL}" ]; then \
+      for i in 1 2 3; do \
+        curl -fsSL --retry 3 -o /tmp/instantclient.zip "${IC_URL}" && break || { echo "retry ${i} ..."; sleep 5; }; \
+      done && \
+      unzip -q /tmp/instantclient.zip -d /opt/oracle && rm -f /tmp/instantclient.zip && \
+      ln -sfn "$(ls -d /opt/oracle/instantclient_* | head -n1)" /opt/oracle/instantclient && \
+      echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf && ldconfig; \
+    fi && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+# Symlink resolves to the extracted instantclient_19_* dir (LD_LIBRARY_PATH does
+# not glob), so this single stable path works on both arches.
+ENV LD_LIBRARY_PATH=/opt/oracle/instantclient:$LD_LIBRARY_PATH
+
+RUN groupadd -r app && useradd -r -g app -m -d /home/app -s /usr/sbin/nologin app && \
+    mkdir -p /home/app /app/backend/db /app/frontend && chown -R app:app /app /home/app

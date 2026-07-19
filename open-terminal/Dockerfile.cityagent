@@ -1,0 +1,34 @@
+# CityAgent terminal sandbox — trimmed, self-built (NO OpenWebUI/ghcr image).
+#
+# Open Terminal is a standalone MIT project (github.com/open-webui/open-terminal)
+# distributed on PyPI as `open-terminal`. We install it from PyPI onto a slim
+# Python base and add ONLY the data-analysis libs the agent needs — no node,
+# ffmpeg, LaTeX, or docker-cli (that's what makes the upstream `latest` image 4GB).
+# Result: `cityagent-terminal:dev`, ~300-400MB, fully ours.
+#
+# Runtime hardening is applied at the compose layer (egress-locked internal
+# network, MULTI_USER, mem/pids caps, no published port) — see
+# docker-compose.build.yaml `terminal` service.
+FROM python:3.12-slim
+
+# Minimal OS deps: a compiler is only needed if a lib lacks a wheel; keep slim.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# open-terminal (the sandbox) + the analysis stack the agent writes code against.
+RUN pip install --no-cache-dir \
+        open-terminal \
+        pandas numpy duckdb pyarrow openpyxl python-pptx python-docx matplotlib reportlab \
+        scikit-learn scipy \
+        "markitdown[pptx,docx,xlsx,pdf]"
+
+# Per-user Linux isolation on by default (each authenticated identity → own home).
+ENV OPEN_TERMINAL_MULTI_USER=true \
+    OPEN_TERMINAL_HOST=0.0.0.0 \
+    OPEN_TERMINAL_PORT=8000
+
+EXPOSE 8000
+
+# API key is injected via OPEN_TERMINAL_API_KEY at runtime (compose/secret).
+CMD ["open-terminal", "run", "--host", "0.0.0.0", "--port", "8000"]

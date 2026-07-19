@@ -1,0 +1,633 @@
+<template>
+  <UModal v-model="isOpen" :ui="{ width: 'sm:max-w-xl lg:max-w-5xl' }">
+    <div class="p-5">
+      <!-- Step 1: Select data source type -->
+      <div v-if="step === 'select'">
+        <div class="flex items-center justify-between mb-4">
+          <h3 class="text-lg font-semibold">{{ $t('data.addConnection') }}</h3>
+          <button @click="isOpen = false" class="text-gray-400 hover:text-gray-600">
+            <UIcon name="heroicons-x-mark" class="w-5 h-5" />
+          </button>
+        </div>
+        <p class="text-sm text-gray-500 mb-4">{{ $t('data.selectTypeHint') }}</p>
+
+        <!-- Demo data sources at the top -->
+        <div v-if="uninstalledDemos.length > 0" class="mb-4">
+          <div class="text-xs text-gray-400 mb-2">{{ $t('data.trySample') }}</div>
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="demo in uninstalledDemos"
+              :key="`demo-${demo.id}`"
+              @click="handleInstallDemo(demo.id)"
+              :disabled="installingDemo === demo.id"
+              class="inline-flex items-center gap-2 px-3 py-1.5 text-xs text-gray-600 rounded-full border border-gray-200 bg-white hover:bg-gray-50 hover:border-gray-300 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Spinner v-if="installingDemo === demo.id" class="h-3 w-3" />
+              <DataSourceIcon v-else class="h-4" :type="demo.type" />
+              {{ demo.name }}
+              <span class="text-[9px] font-medium uppercase tracking-wide text-purple-600 bg-purple-100 px-1.5 py-0.5 rounded">{{ $t('data.sampleTag') }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Search input -->
+        <div class="mb-4">
+          <UInput
+            v-model="searchQuery"
+            :placeholder="$t('data.searchSources')"
+            icon="i-heroicons-magnifying-glass"
+            size="sm"
+          />
+        </div>
+
+        <!-- Loading state -->
+        <div v-if="loadingDataSources" class="flex items-center justify-center py-12">
+          <Spinner class="h-4 w-4 text-gray-400" />
+        </div>
+
+        <!-- Data source grid -->
+        <div v-else class="grid grid-cols-3 sm:grid-cols-4 gap-3 max-h-[300px] overflow-y-auto">
+          <button
+            v-for="ds in filteredDataSources"
+            :key="ds.type"
+            type="button"
+            :disabled="isLocked(ds)"
+            @click="!isLocked(ds) && selectType(ds)"
+            :class="[
+              'group rounded-lg p-3 bg-white border transition-all w-full',
+              isLocked(ds)
+                ? 'opacity-60 cursor-not-allowed border-gray-200'
+                : 'hover:bg-gray-50 border-gray-100 hover:border-[#E8C9B5]'
+            ]"
+          >
+            <div class="flex flex-col items-center text-center">
+              <div class="p-1 relative">
+                <DataSourceIcon class="h-6" :type="ds.type" />
+                <div v-if="isLocked(ds)" class="absolute -top-1 -end-1">
+                  <svg class="h-3 w-3 text-gray-400" fill="currentColor" viewBox="0 0 20 20">
+                    <path fill-rule="evenodd" d="M5 9V7a5 5 0 0110 0v2a2 2 0 012 2v5a2 2 0 01-2 2H5a2 2 0 01-2-2v-5a2 2 0 012-2zm8-2v2H7V7a3 3 0 016 0z" clip-rule="evenodd" />
+                  </svg>
+                </div>
+              </div>
+              <div class="text-xs text-gray-500 mt-1">{{ ds.title }}</div>
+              <div v-if="isLocked(ds)" class="mt-1">
+                <span class="text-[9px] font-medium uppercase tracking-wide text-purple-600 bg-purple-100 px-1.5 py-0.5 rounded">
+                  {{ $t('data.enterprise') }}
+                </span>
+              </div>
+            </div>
+          </button>
+        </div>
+
+        <!-- No results -->
+        <div v-if="!loadingDataSources && filteredDataSources.length === 0" class="text-center py-8 text-gray-500 text-sm">
+          {{ $t('data.noSourcesFound', { query: searchQuery }) }}
+        </div>
+      </div>
+
+      <!-- Step 2: Connection form -->
+      <div v-else-if="step === 'form'">
+        <div class="flex items-center gap-2 mb-4">
+          <button type="button" @click="backToSelect" class="text-gray-500 hover:text-gray-700">
+            <UIcon name="heroicons-chevron-left" class="w-5 h-5" />
+          </button>
+          <DataSourceIcon :type="selectedDataSource?.type" class="h-5" />
+          <h3 class="text-lg font-semibold">{{ selectedDataSource?.title }}</h3>
+          <button @click="isOpen = false" class="ms-auto text-gray-400 hover:text-gray-600">
+            <UIcon name="heroicons-x-mark" class="w-5 h-5" />
+          </button>
+        </div>
+
+        <MCPConnectionForm
+          v-if="selectedDataSource?.type === 'mcp'"
+          @saved="handleToolProviderSaved"
+          @cancel="backToSelect"
+        />
+        <CustomAPIConnectionForm
+          v-else-if="selectedDataSource?.type === 'custom_api'"
+          @saved="handleToolProviderSaved"
+          @cancel="backToSelect"
+        />
+        <!-- Admin-credential connectors (integrations + Power BI / Fabric
+             service-principal): ADMIN gets the raw org-credential form
+             (Tenant/Client/Secret = configure once). MEMBERS never see
+             credentials — they get a one-click Connect card and sign in as
+             themselves against the admin's template. -->
+        <IntegrationConnectionForm
+          v-else-if="isGenericIntegration(selectedDataSource?.type) && canManageConnections && !memberConnectOnly"
+          :integration-type="selectedDataSource?.type"
+          :integration-title="selectedDataSource?.title"
+          @saved="handleToolProviderSaved"
+          @cancel="backToSelect"
+        />
+        <ConnectorConnectCard
+          v-else-if="(!canManageConnections || memberConnectOnly) && (needsAdminCredential(selectedDataSource?.type) || !!templateForType(selectedDataSource?.type))"
+          :integration-type="selectedDataSource?.type"
+          :integration-title="selectedDataSource?.title"
+          :template="templateForType(selectedDataSource?.type)"
+          @connect="openMemberConnect"
+          @cancel="backToSelect"
+        />
+        <template v-else>
+          <!-- Visibility selector — any member can choose who can use this connection.
+               Hidden when deferSharing: created Private, shared later from the table. -->
+          <div v-if="!deferSharing" class="mb-4">
+            <div class="text-xs font-medium text-[#6b6b6b] mb-1.5">Who can use this connection?</div>
+            <div class="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                @click="visibility = 'private'"
+                :class="[
+                  'rounded-lg border px-3 py-2 text-start transition',
+                  visibility === 'private' ? 'border-[#1F6F8B] bg-[#E4F0F4]' : 'border-[#E7EAEE] bg-white hover:border-[#1F6F8B]'
+                ]"
+              >
+                <div class="text-[13px] font-semibold text-[#1c1e22]">🔒 Private</div>
+                <div class="text-[11px] text-[#6b6b6b]">Only you</div>
+              </button>
+              <button
+                type="button"
+                @click="visibility = 'shared'"
+                :class="[
+                  'rounded-lg border px-3 py-2 text-start transition',
+                  visibility === 'shared' ? 'border-[#1F6F8B] bg-[#E4F0F4]' : 'border-[#E7EAEE] bg-white hover:border-[#1F6F8B]'
+                ]"
+              >
+                <div class="text-[13px] font-semibold text-[#1c1e22]">👥 Shared</div>
+                <div class="text-[11px] text-[#6b6b6b]">Specific people / groups</div>
+              </button>
+              <button
+                type="button"
+                @click="visibility = 'org'"
+                :class="[
+                  'rounded-lg border px-3 py-2 text-start transition',
+                  visibility === 'org' ? 'border-[#1F6F8B] bg-[#E4F0F4]' : 'border-[#E7EAEE] bg-white hover:border-[#1F6F8B]'
+                ]"
+              >
+                <div class="text-[13px] font-semibold text-[#1c1e22]">🌐 Org-wide</div>
+                <div class="text-[11px] text-[#6b6b6b]">Everyone in the org</div>
+              </button>
+            </div>
+            <p v-if="visibility === 'shared'" class="mt-2 text-[11px] text-[#6b6b6b]">
+              After it's created, you'll pick exactly who can use it.
+            </p>
+          </div>
+
+          <ConnectForm
+            @success="handleConnectionSuccess"
+            :scope="scope"
+            :visibility="visibility"
+            :studioId="studioId"
+            :initialType="selectedDataSource?.type"
+            :initialName="selectedDataSource?.title"
+            :allowNameEdit="true"
+            :forceShowSystemCredentials="true"
+            :showRequireUserAuthToggle="true"
+            :initialRequireUserAuth="false"
+            :showTestButton="true"
+            :showLLMToggle="false"
+            :hideHeader="true"
+            mode="create_connection_only"
+          />
+        </template>
+      </div>
+
+      <!-- Step 3: Indexing progress -->
+      <div v-else-if="step === 'indexing'">
+        <div class="flex items-center gap-2 mb-4">
+          <DataSourceIcon :type="selectedDataSource?.type" class="h-5" />
+          <h3 class="text-lg font-semibold">{{ createdConnection?.name || selectedDataSource?.title }}</h3>
+          <span
+            v-if="indexingState?.status === 'completed'"
+            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border bg-green-50 text-green-700 border-green-200"
+          >
+            <UIcon name="heroicons-check-circle" class="w-3.5 h-3.5" />
+            Connected
+          </span>
+          <span
+            v-else-if="indexingState?.status === 'failed'"
+            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border bg-red-50 text-red-700 border-red-200"
+          >
+            <UIcon name="heroicons-exclamation-triangle" class="w-3.5 h-3.5" />
+            Failed
+          </span>
+          <span
+            v-else
+            class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border bg-[#F5F6F8] text-[#A8330F] border-[#E8C9B5]"
+          >
+            <Spinner class="w-3 h-3" />
+            Indexing
+          </span>
+        </div>
+
+        <div class="border border-gray-100 rounded-lg p-4 bg-gray-50">
+          <div class="text-xs uppercase tracking-wide text-gray-400 mb-2">Schema discovery</div>
+          <ConnectionIndexingProgress :indexing="indexingState" :show-logs="true" />
+        </div>
+
+        <div class="flex items-center justify-end gap-2 mt-4">
+          <UButton
+            v-if="indexingState?.status === 'failed'"
+            color="amber"
+            variant="soft"
+            size="sm"
+            :loading="retrying"
+            @click="retryIndexing"
+          >
+            <UIcon name="heroicons-arrow-path" class="w-4 h-4 me-1" />
+            Retry
+          </UButton>
+          <UButton
+            color="primary"
+            size="sm"
+            :disabled="!isIndexingTerminal"
+            @click="finishConnect"
+          >
+            Connect
+          </UButton>
+        </div>
+      </div>
+
+    </div>
+  </UModal>
+
+  <!-- Member sign-in flow (reused): drives POST /connectors/{id}/connect with
+       the member's own account. Overlays above this modal (z-[80]). -->
+  <ConnectorsRegisterModal
+    v-model="showRegister"
+    :template="activeTemplate"
+    @registered="onMemberRegistered"
+  />
+</template>
+
+<script setup lang="ts">
+import Spinner from '~/components/Spinner.vue'
+import ConnectForm from '~/components/datasources/ConnectForm.vue'
+import ConnectionIndexingProgress from '~/components/ConnectionIndexingProgress.vue'
+import MCPConnectionForm from '~/components/MCPConnectionForm.vue'
+import CustomAPIConnectionForm from '~/components/CustomAPIConnectionForm.vue'
+import IntegrationConnectionForm from '~/components/IntegrationConnectionForm.vue'
+import ConnectorConnectCard from '~/components/connectors/ConnectorConnectCard.vue'
+import ConnectorsRegisterModal from '~/components/connectors/ConnectorsRegisterModal.vue'
+import { useEnterprise } from '~/ee/composables/useEnterprise'
+import { isIndexingActive, type ConnectionIndexing } from '~/composables/useConnectionStatus'
+
+const props = defineProps<{
+  modelValue: boolean
+  initialSelectedType?: string
+  canCreateShared?: boolean
+  // When set, a personal connector created here is bound to this studio/agent
+  // (sent as studio_id) so it appears in that agent's "My Connectors" tab.
+  studioId?: string
+  // Per-agent connector catalog: show only "Individual" (own-credential) types —
+  // exclude admin-OAuth connectors that need an org-level app registration.
+  individualOnly?: boolean
+  // Create the connection as PRIVATE and skip the visibility selector; sharing
+  // is set afterward from the connectors table.
+  deferSharing?: boolean
+  // Member-only surface (the Plugins page): NEVER show the admin credential
+  // form here — even a super-admin gets the one-click Connect card (admins
+  // configure in Settings → Connectors). Fixes admin/member both landing on the
+  // raw Tenant/Email/Password form for per-user connectors.
+  memberConnectOnly?: boolean
+}>()
+
+// 3-level visibility — any member can self-service pick the level:
+//   private = only me · shared = specific users/groups · org = everyone.
+// Default to 'org' on the admin connectors page (canCreateShared), else 'private'
+// (studio / personal context). Legacy `scope` is derived for the backend
+// (private → personal, shared/org → shared); the backend uses `visibility` as
+// the source of truth and derives the rest.
+const visibility = ref<'private' | 'shared' | 'org'>(props.deferSharing ? 'private' : (props.canCreateShared ? 'org' : 'private'))
+const scope = computed<'shared' | 'personal'>(() => (visibility.value === 'private' ? 'personal' : 'shared'))
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'created', connection: any): void
+  // Fired after a connection is created with visibility='shared' so the parent
+  // can open the grant picker (ManageConnectionAccessModal) for it.
+  (e: 'shareRequested', connection: any): void
+}>()
+
+const isOpen = computed({
+  get: () => props.modelValue,
+  set: (value) => emit('update:modelValue', value)
+})
+
+const { isLicensed } = useEnterprise()
+const { t } = useI18n()
+const toast = useToast()
+
+// Only super-admins (manage_connections) see the raw org-credential form.
+// Everyone else gets the member Connect card against admin templates.
+const canManageConnections = computed(() => useCan('manage_connections'))
+
+// Admin-published templates the current user can self-register against
+// (GET /connectors/available; [] when HYBRID_PER_USER_CONNECTOR is off).
+const availableTemplates = ref<any[]>([])
+const showRegister = ref(false)
+const activeTemplate = ref<any | null>(null)
+
+// Admin-credential connectors need an org-level app registration (Tenant/
+// Client/Secret) — members must never see that form; they get the Connect
+// card instead. Integrations (ui_form=integration) + PBI/Fabric service-
+// principal types. (mcp/custom_api are handled by their own branches above.)
+function needsAdminCredential(type: string | undefined): boolean {
+  if (!type) return false
+  if (type === 'mcp' || type === 'custom_api') return false
+  return isGenericIntegration(type) || ADMIN_OAUTH_TYPES.has(type)
+}
+
+// The self-service per-user variant admins publish for a service-principal
+// connector — a member connecting "Power BI" signs in against the
+// "powerbi_user" template. Falls back to the type itself.
+const PER_USER_SIBLING: Record<string, string> = {
+  powerbi: 'powerbi_user',
+  ms_fabric: 'ms_fabric_user',
+}
+function templateForType(type: string | undefined): any | null {
+  if (!type) return null
+  const sibling = PER_USER_SIBLING[type]
+  return availableTemplates.value.find((tpl: any) => tpl?.type === type || (sibling && tpl?.type === sibling)) || null
+}
+function openMemberConnect(template: any) {
+  activeTemplate.value = template
+  showRegister.value = true
+}
+function onMemberRegistered(dataSource: any) {
+  showRegister.value = false
+  emit('created', dataSource)
+  toast.add({
+    title: t('data.connectionCreated'),
+    description: t('data.connectionCreatedDesc', { name: activeTemplate.value?.name || t('data.connectionFallback') }),
+    icon: 'i-heroicons-check-circle',
+    color: 'green',
+  })
+  isOpen.value = false
+}
+
+// State
+const step = ref<'select' | 'form' | 'indexing'>('select')
+const searchQuery = ref('')
+const dataSources = ref<any[]>([])
+const demos = ref<any[]>([])
+const loadingDataSources = ref(true)
+const selectedDataSource = ref<any>(null)
+const installingDemo = ref<string | null>(null)
+const createdConnection = ref<any | null>(null)
+const indexingState = ref<ConnectionIndexing | null>(null)
+const retrying = ref(false)
+let pollTimer: ReturnType<typeof setInterval> | null = null
+const POLL_INTERVAL_MS = 2000
+
+const isIndexingTerminal = computed(() =>
+    !!indexingState.value && !isIndexingActive(indexingState.value)
+)
+
+// Computed
+const uninstalledDemos = computed(() => (demos.value || []).filter((demo: any) => !demo.installed))
+
+// Check if data source requires enterprise license
+const isLocked = (ds: any) => ds.requires_license === 'enterprise' && !isLicensed.value
+
+// Filter data sources by search query — tool providers are always prepended
+// The backend now returns every entry — data sources + integrations + MCP /
+// Custom API. We bucket on `is_connection`: true means data-source-shaped
+// (Postgres, SharePoint), false means tool-provider integration (OneDrive,
+// Google Drive, MCP, Custom API). MCP and Custom API have their own bespoke
+// create forms; everything else with is_connection=false uses the generic
+// IntegrationConnectionForm.
+const dataSourceEntries = computed(() =>
+  dataSources.value.filter((d: any) => d.is_connection !== false)
+)
+const integrationEntries = computed(() =>
+  dataSources.value.filter((d: any) => d.is_connection === false)
+)
+
+// Admin-OAuth connector types that need an org-level app registration — hidden
+// from the per-agent "Individual" catalog (individualOnly). Keeps own-credential
+// variants (ms_fabric_user, powerbi_report_server, custom_api) + all DBs/files.
+const ADMIN_OAUTH_TYPES = new Set(['sharepoint', 'onedrive', 'google_drive', 'ms_fabric', 'powerbi', 'mcp'])
+
+const filteredDataSources = computed(() => {
+  // Single grid combining both groups (existing UI behaviour).
+  let all = [...dataSourceEntries.value, ...integrationEntries.value]
+  if (props.individualOnly) {
+    all = all.filter((ds: any) => !ADMIN_OAUTH_TYPES.has(ds.type))
+  }
+  if (!searchQuery.value.trim()) return all
+  const query = searchQuery.value.toLowerCase()
+  return all.filter((ds: any) =>
+    ds.title?.toLowerCase().includes(query) ||
+    ds.type?.toLowerCase().includes(query)
+  )
+})
+
+// Fetch available data sources and demos
+async function fetchDataSources() {
+  loadingDataSources.value = true
+  try {
+    const [availableRes, demosRes, templatesRes] = await Promise.all([
+      useMyFetch('/available_data_sources', { method: 'GET' }),
+      useMyFetch('/data_sources/demos', { method: 'GET' }),
+      // Admin templates the member can one-click connect to. Fails soft: []
+      // when the per-user-connector flag is off or the call errors.
+      useMyFetch('/connectors/available', { method: 'GET' }).catch(() => ({ data: { value: [] } } as any)),
+    ])
+    if (availableRes.data.value) {
+      dataSources.value = availableRes.data.value as any[]
+    }
+    if (demosRes.data.value) {
+      demos.value = demosRes.data.value as any[]
+    }
+    availableTemplates.value = (templatesRes.data.value as any[]) || []
+  } finally {
+    loadingDataSources.value = false
+  }
+}
+
+// Install a demo data source
+async function handleInstallDemo(demoId: string) {
+  installingDemo.value = demoId
+  try {
+    const response = await useMyFetch(`/data_sources/demos/${demoId}`, { method: 'POST' })
+    const result = response.data.value as any
+    if (result?.success) {
+      const demoName = demos.value.find(d => d.id === demoId)?.name || t('data.sampleDataFallback')
+      toast.add({
+        title: t('data.sampleAdded'),
+        description: t('data.sampleAddedNamed', { name: demoName }),
+        icon: 'i-heroicons-check-circle',
+        color: 'green'
+      })
+      emit('created', { id: result.data_source_id, isDemo: true })
+      isOpen.value = false
+    }
+  } finally {
+    installingDemo.value = null
+  }
+}
+
+// Form routing is driven by the registry's `ui_form` field. Independent of
+// is_connection — e.g., OneDrive is a data-source-shape connection
+// (catalog_ownership=per_user) but uses the lean integration form.
+function uiFormFor(type: string | undefined): string {
+  if (!type) return 'data_source'
+  const entry = dataSources.value.find((d: any) => d.type === type)
+  return entry?.ui_form || 'data_source'
+}
+function isGenericIntegration(type: string | undefined): boolean {
+  return uiFormFor(type) === 'integration'
+}
+
+// Connections that should skip the schema-indexing step on save. Anything
+// without an admin-side catalog (tool providers + per-user catalogs).
+const SKIP_INDEXING_TYPES = computed(() =>
+  dataSources.value.filter((d: any) =>
+    d.catalog_ownership === 'none' || d.catalog_ownership === 'per_user'
+  )
+)
+
+function selectType(ds: any) {
+  selectedDataSource.value = ds
+  step.value = 'form'
+}
+
+function handleToolProviderSaved(connection: any) {
+  createdConnection.value = connection
+  toast.add({
+    title: t('data.connectionCreated'),
+    description: t('data.connectionCreatedDesc', { name: connection?.name || t('data.connectionFallback') }),
+    icon: 'i-heroicons-check-circle',
+    color: 'green',
+  })
+  emit('created', connection)
+  if (visibility.value === 'shared' && connection) emit('shareRequested', connection)
+  isOpen.value = false
+}
+
+function backToSelect() {
+  selectedDataSource.value = null
+  step.value = 'select'
+}
+
+function handleConnectionSuccess(connection: any) {
+  // Tool-provider connections (OneDrive, Google Drive, etc.) have no schema
+  // to index — close the modal as soon as the save succeeds, same as MCP.
+  if (SKIP_INDEXING_TYPES.value.some((t: any) => t.type === connection?.type)) {
+    handleToolProviderSaved(connection)
+    return
+  }
+  // Stash the created connection and switch to the indexing step. We do NOT
+  // close the modal — the user watches indexing run, then clicks Connect.
+  createdConnection.value = connection
+  // Some create endpoints inline a starter `indexing` payload; otherwise
+  // we fetch on first poll.
+  indexingState.value = (connection?.indexing as ConnectionIndexing) || null
+  step.value = 'indexing'
+  startPolling()
+}
+
+async function fetchIndexing() {
+  const id = createdConnection.value?.id
+  if (!id) return
+  try {
+    const { data } = await useMyFetch(`/connections/${id}/indexing`, { method: 'GET' })
+    if ((data as any).value) {
+      indexingState.value = (data as any).value as ConnectionIndexing
+    }
+  } catch {
+    // Transient — keep polling
+  }
+}
+
+function startPolling() {
+  stopPolling()
+  // Initial fetch — if the create response didn't include indexing.
+  fetchIndexing().then(() => {
+    if (isIndexingActive(indexingState.value)) {
+      pollTimer = setInterval(() => {
+        if (!isIndexingActive(indexingState.value)) {
+          stopPolling()
+          return
+        }
+        fetchIndexing()
+      }, POLL_INTERVAL_MS)
+    }
+  })
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+async function retryIndexing() {
+  const id = createdConnection.value?.id
+  if (!id || retrying.value) return
+  retrying.value = true
+  try {
+    const { data } = await useMyFetch(`/connections/${id}/reindex`, { method: 'POST' })
+    const result = (data as any).value
+    if (result?.indexing) {
+      indexingState.value = result.indexing as ConnectionIndexing
+    }
+    startPolling()
+  } finally {
+    retrying.value = false
+  }
+}
+
+function finishConnect() {
+  // The Connect button is enabled only at terminal state. Emit `created`
+  // here (not on initial success) so the parent only refreshes once
+  // schema is in place.
+  if (createdConnection.value) {
+    emit('created', createdConnection.value)
+    if (visibility.value === 'shared') emit('shareRequested', createdConnection.value)
+    if (indexingState.value?.status === 'completed') {
+      toast.add({
+        title: t('data.connectionCreated'),
+        description: t('data.connectionCreatedDesc', { name: createdConnection.value?.name || t('data.connectionFallback') }),
+        icon: 'i-heroicons-check-circle',
+        color: 'green',
+      })
+    }
+  }
+  isOpen.value = false
+}
+
+function reset() {
+  step.value = 'select'
+  visibility.value = props.deferSharing ? 'private' : (props.canCreateShared ? 'org' : 'private')
+  searchQuery.value = ''
+  selectedDataSource.value = null
+  createdConnection.value = null
+  indexingState.value = null
+  retrying.value = false
+  showRegister.value = false
+  activeTemplate.value = null
+  stopPolling()
+}
+
+onBeforeUnmount(() => stopPolling())
+watch(isOpen, (val) => { if (!val) stopPolling() })
+
+// Reset state when modal opens
+watch(isOpen, async (val) => {
+  if (val) {
+    reset()
+    await fetchDataSources()
+
+    // If initial type provided, auto-select it
+    if (props.initialSelectedType) {
+      const ds = dataSources.value.find((d: any) => d.type === props.initialSelectedType)
+      if (ds) {
+        selectType(ds)
+      }
+    }
+  }
+})
+</script>

@@ -1,0 +1,113 @@
+# Deployment Configuration
+base_url: http://0.0.0.0:3000
+
+
+# Feature Flags
+features:
+  allow_uninvited_signups: false
+  allow_multiple_organizations: false 
+  verify_emails: false
+
+
+auth:
+  mode: "hybrid" # hybrid | local_only | sso_only
+
+google_oauth:
+  enabled: false
+
+# oidc_providers:
+#- name: okta
+#  enabled: false
+#  issuer: https://YOUR_OKTA_DOMAIN.okta.com/oauth2/default
+#  client_id: ${DASH_OKTA_CLIENT_ID}
+#  client_secret: ${DASH_OKTA_CLIENT_SECRET}
+#  scopes: ["openid", "profile", "email"]
+#  pkce: true
+#  client_auth_method: basic
+#  discovery: true
+#  uid_claim: sub
+ # Optional overrides:
+ # redirect_path: /api/auth/okta/callback
+ # extra_authorize_params: { prompt: login }
+ # extra_token_params: {}
+
+# LDAP / Active Directory
+# ldap:
+#   enabled: false
+#   url: ldaps://ad.company.com:636
+#   bind_dn: cn=service-account,ou=Services,dc=company,dc=com
+#   bind_password: ${DASH_LDAP_BIND_PASSWORD}
+#   base_dn: dc=company,dc=com
+#   user_search_base: ou=Users,dc=company,dc=com
+#   user_search_filter: "(objectClass=person)"
+#   user_email_attribute: mail
+#   group_search_base: ou=Groups,dc=company,dc=com
+#   group_search_filter: "(objectClass=group)"
+#   group_name_attribute: cn
+#   group_member_attribute: member       # "member" (AD) or "memberUid" (OpenLDAP)
+#   group_member_format: dn              # "dn" or "uid"
+#   sync_interval_minutes: 60
+#   auto_provision_users: false
+
+# SMTP / Email
+# smtp_settings:
+#   host: smtp.example.com
+#   port: 587
+#   from_name: "Dash"
+#   from_email: noreply@example.com
+#   use_tls: true
+#   use_ssl: false
+#   validate_certs: true
+#   # Authentication is optional. For anonymous/open relays set
+#   # use_credentials: false and omit username/password.
+#   use_credentials: true
+#   username: ${DASH_SMTP_USERNAME}
+#   password: ${DASH_SMTP_PASSWORD}
+
+encryption_key: ${DASH_ENCRYPTION_KEY}
+
+# Default LLM provider seeded for every NEW organization.
+# OpenRouter (OpenAI-compatible) with the current model set. The API key is
+# left blank on purpose — the user pastes their own OpenRouter key from the UI
+# (Settings -> Models). is_preset:false keeps it editable. Never commit a key.
+default_llm:
+  - provider_type: custom
+    provider_name: OpenRouter
+    api_key: ""
+    is_preset: false
+    additional_config:
+      base_url: https://openrouter.ai/api/v1
+      verify_ssl: true
+    # All seeded models ship PRECONFIGURED (is_preset implied by config-seed).
+    # Verified through AgentV2 smoke tests (v1.62 model evals). Opus dropped.
+    models:
+      - { model_id: anthropic/claude-sonnet-4.6, model_name: Claude Sonnet 4.6, is_default: true }
+      - { model_id: anthropic/claude-haiku-4.5, model_name: Claude Haiku 4.5, is_small_default: true }
+      - { model_id: openai/gpt-5.4-mini, model_name: GPT-5.4 Mini }
+      - { model_id: google/gemini-2.5-flash, model_name: Gemini 2.5 Flash }
+      - { model_id: deepseek/deepseek-v4-pro, model_name: DeepSeek V4 Pro }
+      - { model_id: minimax/minimax-m2.5, model_name: MiniMax M2.5 }
+      - { model_id: minimax/minimax-m3, model_name: MiniMax M3 }
+      - { model_id: moonshotai/kimi-k2.6, model_name: Kimi K2.6 }
+      - { model_id: z-ai/glm-5.1, model_name: GLM 5.1 }
+      - { model_id: z-ai/glm-5.2, model_name: GLM 5.2 }
+
+intercom:
+  enabled: true
+
+telemetry:
+  enabled: true
+
+swagger:
+  enabled: false
+
+# OpenTelemetry
+otel:
+  enabled: false
+#  service_name: dash-backend
+#  traces_endpoint: http://localhost:4317
+#  protocol: grpc  # grpc or http/protobuf
+#  headers: ""  # format: key1=value1,key2=value2
+
+# license:
+#    key: ${DASH_LICENSE_KEY}
